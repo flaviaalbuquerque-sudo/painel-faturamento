@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { db } from './firebase';
-import { collection, addDoc, onSnapshot, updateDoc, deleteDoc, doc, query, orderBy } from 'firebase/firestore';
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot, updateDoc, deleteDoc, doc, query, orderBy } from 'firebase/firestore';
 import { 
   AlertTriangle, Clock, PlusCircle, ShieldAlert, 
   FileCode, ChevronRight, X, Edit3, Trash2, MessageSquare, Paperclip,
@@ -64,8 +65,35 @@ const CHAMADOS_NTI_INICIAIS = [
   { codAtendimento: '', numChamado: '86.861', data_abertura: '2026-07-10', nomeSolicitante: 'Faturamento', emailSolicitante: 'faturamento@hospitalunimedcaruaru.com.br', criticaErro: 'Solicitação de Raspberry / Estação de Trabalho', sistema: 'Hardware', status: 'Aguardando TI', empresa: 'Hospital', convenio: 'Geral', usuario: 'NTI Import', observacao: 'Solicitado via ClickUp' }
 ];
 
+// Inicializa o Firestore diretamente no arquivo único, com fallback seguro caso não haja config injetada
+let db = null;
+let auth = null;
+try {
+  const rawConfig =
+    typeof __firebase_config !== 'undefined'
+      ? (typeof __firebase_config === 'string' ? JSON.parse(__firebase_config) : __firebase_config)
+      : {
+          apiKey: import.meta?.env?.VITE_FIREBASE_API_KEY || '',
+          authDomain: import.meta?.env?.VITE_FIREBASE_AUTH_DOMAIN || '',
+          projectId: import.meta?.env?.VITE_FIREBASE_PROJECT_ID || '',
+          storageBucket: import.meta?.env?.VITE_FIREBASE_STORAGE_BUCKET || '',
+          messagingSenderId: import.meta?.env?.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+          appId: import.meta?.env?.VITE_FIREBASE_APP_ID || '',
+        };
+
+  if (rawConfig && rawConfig.projectId) {
+    const app = getApps().length > 0 ? getApp() : initializeApp(rawConfig);
+    db = getFirestore(app);
+    auth = getAuth(app);
+  }
+} catch (err) {
+  console.warn('Firebase não inicializado neste ambiente; operando em modo local/contingência:', err);
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('inicio');
+  const [authReady, setAuthReady] = useState(!auth);
+  const [permissionDenied, setPermissionDenied] = useState(false);
   const [items, setItems] = useState([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
@@ -145,76 +173,161 @@ export default function App() {
     setCurrentPage(1);
   }, [activeTab, filterStatus, filterProfat, filterSistema, filterChamado, filterDateStart, filterDateEnd, showHistory]);
 
+  // Garante autenticação (anônima ou via token) antes de ler o Firestore
+  useEffect(() => {
+    if (!auth) {
+      setAuthReady(true);
+      return;
+    }
+
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else if (!auth.currentUser) {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.warn('Aviso na autenticação Firebase (tentando acesso direto):', err.code || err.message);
+      } finally {
+        setAuthReady(true);
+      }
+    };
+
+    initAuth();
+    const unsubAuth = onAuthStateChanged(auth, () => {
+      setAuthReady(true);
+    });
+    return () => unsubAuth();
+  }, []);
+
   // Listener para o Dashboard Global e Notificações em Tempo Real
   useEffect(() => {
+    if (!authReady) return;
     const collections = ['criticas', 'sem_valor', 'sem_tuss', 'chamados'];
+
+    const applyLocalFallbackStats = () => {
+      const importadosFormatados = CHAMADOS_NTI_INICIAIS.map((c, idx) => ({
+        id: `nti-${idx}`,
+        ...c,
+        createdAt: c.data_abertura ? `${c.data_abertura}T00:00:00.000Z` : new Date().toISOString()
+      }));
+      setDashStats({
+        criticas: {
+          total: importadosFormatados.length,
+          pendente: importadosFormatados.filter(d => d.status === 'Pendente').length,
+          andamento: importadosFormatados.filter(d => d.status === 'Em Andamento').length,
+          aguardandoTi: importadosFormatados.filter(d => d.status === 'Aguardando TI').length,
+          concluido: importadosFormatados.filter(d => d.status === 'Concluído').length,
+        },
+        sem_valor: { total: 0, pendente: 0, andamento: 0, concluido: 0, slaEstourado: 0 },
+        sem_tuss: { total: 0, pendente: 0, andamento: 0, concluido: 0, slaEstourado: 0 },
+        chamados: { total: 0, pendente: 0, andamento: 0, concluido: 0, altaPrioridade: 0 }
+      });
+    };
+
+    if (!db || permissionDenied) {
+      applyLocalFallbackStats();
+      return;
+    }
+
     const unsubscribes = collections.map(colName => {
       const q = query(collection(db, colName));
-      return onSnapshot(q, (snapshot) => {
-        let docs = snapshot.docs.map(doc => doc.data());
-        
-        if (colName === 'criticas') {
-          const importadosFormatados = CHAMADOS_NTI_INICIAIS.map((c, idx) => ({
-            id: `nti-${idx}`,
-            ...c,
-            createdAt: c.data_abertura ? `${c.data_abertura}T00:00:00.000Z` : new Date().toISOString()
-          }));
-          const firebaseNumChamados = new Set(docs.map(d => d.numChamado).filter(Boolean));
-          const importadosFiltrados = importadosFormatados.filter(i => !firebaseNumChamados.has(i.numChamado));
-          docs = [...docs, ...importadosFiltrados];
-        }
-
-        const total = docs.length;
-        const pendente = docs.filter(d => (d.status || 'Pendente') === 'Pendente' || d.status === 'Aberto').length;
-        const andamento = docs.filter(d => d.status === 'Em Andamento' || d.status === 'Em andamento').length;
-        const aguardandoTi = docs.filter(d => d.status === 'Aguardando TI').length;
-        const concluido = docs.filter(d => d.status === 'Concluído').length;
-
-        let slaEstourado = 0;
-        if (colName === 'sem_valor') {
-          slaEstourado = docs.filter(d => {
-            if (d.status === 'Concluído' || !d.dtSolicitacao) return false;
-            return ((new Date() - new Date(d.dtSolicitacao)) / 3600000) > 48;
-          }).length;
-        }
-        if (colName === 'sem_tuss') {
-          slaEstourado = docs.filter(d => {
-            if (d.status === 'Concluído' || !d.dtSolicitacao) return false;
-            return ((new Date() - new Date(d.dtSolicitacao)) / 3600000) > 24;
-          }).length;
-        }
-
-        let altaPrioridade = 0;
-        if (colName === 'chamados') {
-          altaPrioridade = docs.filter(d => d.prioridade === 'Alta' && d.status !== 'Concluído').length;
-        }
-
-        if (previousTotalRef.current[colName] !== undefined && total > previousTotalRef.current[colName]) {
-          if (Notification.permission === 'granted') {
-            new Notification('🔔 Nova Demanda Registrada!', {
-              body: `Novo registro inserido no módulo: ${colName.toUpperCase()}`,
-              icon: '/logo-unimed.png'
-            });
+      return onSnapshot(
+        q,
+        (snapshot) => {
+          setPermissionDenied(false);
+          let docs = snapshot.docs.map(doc => doc.data());
+          
+          if (colName === 'criticas') {
+            const importadosFormatados = CHAMADOS_NTI_INICIAIS.map((c, idx) => ({
+              id: `nti-${idx}`,
+              ...c,
+              createdAt: c.data_abertura ? `${c.data_abertura}T00:00:00.000Z` : new Date().toISOString()
+            }));
+            const firebaseNumChamados = new Set(docs.map(d => d.numChamado).filter(Boolean));
+            const importadosFiltrados = importadosFormatados.filter(i => !firebaseNumChamados.has(i.numChamado));
+            docs = [...docs, ...importadosFiltrados];
           }
-        }
-        previousTotalRef.current[colName] = total;
 
-        setDashStats(prev => ({
-          ...prev,
-          [colName]: { total, pendente, andamento, aguardandoTi, concluido, slaEstourado, altaPrioridade }
-        }));
-      });
+          const total = docs.length;
+          const pendente = docs.filter(d => (d.status || 'Pendente') === 'Pendente' || d.status === 'Aberto').length;
+          const andamento = docs.filter(d => d.status === 'Em Andamento' || d.status === 'Em andamento').length;
+          const aguardandoTi = docs.filter(d => d.status === 'Aguardando TI').length;
+          const concluido = docs.filter(d => d.status === 'Concluído').length;
+
+          let slaEstourado = 0;
+          if (colName === 'sem_valor') {
+            slaEstourado = docs.filter(d => {
+              if (d.status === 'Concluído' || !d.dtSolicitacao) return false;
+              return ((new Date() - new Date(d.dtSolicitacao)) / 3600000) > 48;
+            }).length;
+          }
+          if (colName === 'sem_tuss') {
+            slaEstourado = docs.filter(d => {
+              if (d.status === 'Concluído' || !d.dtSolicitacao) return false;
+              return ((new Date() - new Date(d.dtSolicitacao)) / 3600000) > 24;
+            }).length;
+          }
+
+          let altaPrioridade = 0;
+          if (colName === 'chamados') {
+            altaPrioridade = docs.filter(d => d.prioridade === 'Alta' && d.status !== 'Concluído').length;
+          }
+
+          if (previousTotalRef.current[colName] !== undefined && total > previousTotalRef.current[colName]) {
+            if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+              new Notification('🔔 Nova Demanda Registrada!', {
+                body: `Novo registro inserido no módulo: ${colName.toUpperCase()}`,
+                icon: '/logo-unimed.png'
+              });
+            }
+          }
+          previousTotalRef.current[colName] = total;
+
+          setDashStats(prev => ({
+            ...prev,
+            [colName]: { total, pendente, andamento, aguardandoTi, concluido, slaEstourado, altaPrioridade }
+          }));
+        },
+        (error) => {
+          console.warn(`Modo offline/local ativado (${colName}):`, error.code || error.message);
+          if (error.code === 'permission-denied') {
+            setPermissionDenied(true);
+          }
+          applyLocalFallbackStats();
+        }
+      );
     });
 
     return () => unsubscribes.forEach(unsub => unsub());
-  }, []);
+  }, [authReady, permissionDenied]);
 
   // Listener para a Tabela Ativa
   useEffect(() => {
-    if (activeTab === 'inicio') return;
+    if (activeTab === 'inicio' || !authReady) return;
+
+    const loadFallbackTable = () => {
+      if (activeTab === 'criticas') {
+        const importadosFormatados = CHAMADOS_NTI_INICIAIS.map((c, idx) => ({
+          id: `nti-${idx}`,
+          ...c,
+          createdAt: c.data_abertura ? `${c.data_abertura}T00:00:00.000Z` : new Date().toISOString()
+        }));
+        setItems(importadosFormatados);
+      } else {
+        setItems([]);
+      }
+    };
+
+    if (!db || permissionDenied) {
+      loadFallbackTable();
+      return;
+    }
 
     const q = query(collection(db, activeTab), orderBy('createdAt', 'desc'));
     const unsubscribe = onSnapshot(q, (snapshot) => {
+      setPermissionDenied(false);
       const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       
       if (activeTab === 'criticas') {
@@ -232,58 +345,48 @@ export default function App() {
         setItems(data);
       }
     }, (error) => {
-      console.error("Erro ao buscar dados do Firebase:", error);
-      if (activeTab === 'criticas') {
-        const importadosFormatados = CHAMADOS_NTI_INICIAIS.map((c, idx) => ({
-          id: `nti-${idx}`,
-          ...c,
-          createdAt: c.data_abertura ? `${c.data_abertura}T00:00:00.000Z` : new Date().toISOString()
-        }));
-        setItems(importadosFormatados);
+      console.warn("Erro ao buscar dados do Firebase (usando base local):", error.code || error.message);
+      if (error.code === 'permission-denied') {
+        setPermissionDenied(true);
       }
+      loadFallbackTable();
     });
     return () => unsubscribe();
-  }, [activeTab]);
+  }, [activeTab, authReady, permissionDenied]);
 
-  const toggleNotifications = () => {
-    if (!('Notification' in window)) {
-      alert('Seu navegador não suporta notificações de área de trabalho.');
+  const toggleNotifications = async () => {
+    if (typeof Notification === 'undefined') {
+      alert("Seu navegador não suporta notificações na área de trabalho.");
       return;
     }
     if (Notification.permission === 'granted') {
-      setNotificationsEnabled(true);
-      alert('Alertas de novas demandas já estão ativos!');
-    } else {
-      Notification.requestPermission().then(permission => {
-        if (permission === 'granted') {
-          setNotificationsEnabled(true);
-          new Notification('Faturamento Unimed', {
-            body: 'Notificações ativadas! Você será avisada quando chegar uma nova demanda.',
-            icon: '/logo-unimed.png'
-          });
-        }
-      });
+      setNotificationsEnabled(!notificationsEnabled);
+    } else if (Notification.permission !== 'denied') {
+      const permission = await Notification.requestPermission();
+      if (permission === 'granted') {
+        setNotificationsEnabled(true);
+      }
     }
+  };
+
+  const toggleStatusFilter = (statusValue) => {
+    setFilterStatus((prev) =>
+      prev.includes(statusValue)
+        ? prev.filter((item) => item !== statusValue)
+        : [...prev, statusValue]
+    );
   };
 
   const handleInputChange = (e) => {
     const { name, value } = e.target;
-    setFormData(prev => ({ ...prev, [name]: value }));
-  };
-
-  const toggleStatusFilter = (statusValue) => {
-    setFilterStatus(prev => 
-      prev.includes(statusValue) 
-        ? prev.filter(s => s !== statusValue)
-        : [...prev, statusValue]
-    );
+    setFormData((prev) => ({ ...prev, [name]: value }));
   };
 
   const handleFileChange = (e) => {
     const file = e.target.files[0];
     if (file) {
       if (file.size > 1024 * 1024) {
-        alert("O arquivo é muito grande! O limite de tamanho permitido é de 1 MB.");
+        alert("O arquivo selecionado é muito grande! Por favor, selecione um arquivo de até 1 MB.");
         e.target.value = "";
         return;
       }
@@ -469,7 +572,7 @@ export default function App() {
     };
 
     try {
-      if (String(conclusionItem.id).startsWith('nti-')) {
+      if (String(conclusionItem.id).startsWith('nti-') || !db) {
         setItems(prev => prev.map(i => i.id === conclusionItem.id ? { ...i, ...updateData } : i));
       } else {
         await updateDoc(doc(db, activeTab, conclusionItem.id), updateData);
@@ -491,7 +594,7 @@ export default function App() {
   const handleDeleteItem = async (id) => {
     if (window.confirm("Tem certeza que deseja apagar este registro do banco de dados?")) {
       try {
-        if (String(id).startsWith('nti-')) {
+        if (String(id).startsWith('nti-') || !db) {
           setItems(prev => prev.filter(item => item.id !== id));
         } else {
           await deleteDoc(doc(db, activeTab, id));
@@ -508,7 +611,7 @@ export default function App() {
     try {
       const dataCriacao = formData.data_abertura ? `${formData.data_abertura}T00:00:00.000Z` : new Date().toISOString();
       if (editingId) {
-        if (String(editingId).startsWith('nti-')) {
+        if (String(editingId).startsWith('nti-') || !db) {
           setItems(prev => prev.map(item => item.id === editingId ? { ...formData, id: editingId } : item));
         } else {
           const itemRef = doc(db, activeTab, editingId);
@@ -516,12 +619,17 @@ export default function App() {
           await updateDoc(itemRef, dataToUpdate);
         }
       } else {
-        await addDoc(collection(db, activeTab), {
+        const newRecord = {
           ...formData,
           status: formData.status || 'Pendente',
           data_abertura: formData.data_abertura || new Date().toISOString().substring(0, 10),
           createdAt: dataCriacao
-        });
+        };
+        if (!db) {
+          setItems(prev => [{ id: `local-${Date.now()}`, ...newRecord }, ...prev]);
+        } else {
+          await addDoc(collection(db, activeTab), newRecord);
+        }
       }
       setIsModalOpen(false);
       setEditingId(null);
@@ -541,7 +649,7 @@ export default function App() {
         return;
       }
 
-      if (String(id).startsWith('nti-')) {
+      if (String(id).startsWith('nti-') || !db) {
         setItems(prev => prev.map(item => item.id === id ? { ...item, status: newStatus } : item));
       } else {
         await updateDoc(doc(db, activeTab, id), { status: newStatus });
@@ -646,7 +754,11 @@ export default function App() {
       if (!chamadoMatch) return false;
     }
 
-    if (filterSistema !== 'Todos' && item.sistema !== filterSistema) return false;
+    // Filtro de Sistema (normaliza espaços e maiúsculas para reconhecer "Easy Audit" e "EasyAudit")
+    if (filterSistema !== 'Todos') {
+      const normalizeSistema = (val) => String(val || '').toLowerCase().replace(/\s+/g, '');
+      if (normalizeSistema(item.sistema) !== normalizeSistema(filterSistema)) return false;
+    }
 
     const itemDate = (item.data_abertura || item.createdAt || '').substring(0, 10);
     if (filterDateStart && itemDate < filterDateStart) return false;
@@ -800,6 +912,19 @@ export default function App() {
 
       {/* Conteúdo Principal */}
       <main className="flex-1 flex flex-col overflow-hidden min-w-0">
+        {permissionDenied && (
+          <div className="bg-amber-50 border-b border-amber-300 px-6 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-4 flex-shrink-0">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+              <span>
+                <strong>Modo Local Ativo:</strong> As regras de permissão do Firestore no Firebase Console expiraram ou bloquearam a leitura. Atualize as <em>Firestore Rules</em> no Firebase para sincronizar na nuvem.
+              </span>
+            </div>
+            <button onClick={() => setPermissionDenied(false)} className="text-amber-800 underline font-semibold whitespace-nowrap">
+              Tentar reconectar
+            </button>
+          </div>
+        )}
         
         {/* PÁGINA PRINCIPAL */}
         {activeTab === 'inicio' ? (
@@ -1069,7 +1194,7 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4 pt-1">
+                <div className={`grid grid-cols-1 ${(activeTab === 'chamados' || activeTab === 'criticas') ? 'md:grid-cols-5' : 'md:grid-cols-4'} gap-4 pt-1`}>
                   
                   {/* DROPDOWN MÚLTIPLO DE STATUS */}
                   <div className="relative" ref={statusDropdownRef}>
@@ -1134,19 +1259,34 @@ export default function App() {
                         <select value={filterSistema} onChange={(e) => setFilterSistema(e.target.value)} className="w-full border p-2 rounded-lg text-sm bg-white">
                           <option value="Todos">Todos os Sistemas</option>
                           <option value="SoulMV">SoulMV</option>
-                          <option value="EasyAudit">EasyAudit</option>
+                          <option value="Easy Audit">Easy Audit</option>
                           <option value="SAW">SAW</option>
                         </select>
                       </div>
                     </>
                   ) : (
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1">Buscar por Atendimento / Nº NTI / Solicitante</label>
-                      <div className="relative">
-                        <input type="text" placeholder="Digite Nº, procedimento ou solicitante..." value={filterProfat} onChange={(e) => setFilterProfat(e.target.value)} className="w-full border p-2 pr-8 rounded-lg text-sm" />
-                        <Search className="w-4 h-4 text-slate-400 absolute right-2.5 top-2.5" />
+                    <>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">Buscar por Atendimento / Nº NTI / Solicitante</label>
+                        <div className="relative">
+                          <input type="text" placeholder="Digite Nº, procedimento ou solicitante..." value={filterProfat} onChange={(e) => setFilterProfat(e.target.value)} className="w-full border p-2 pr-8 rounded-lg text-sm" />
+                          <Search className="w-4 h-4 text-slate-400 absolute right-2.5 top-2.5" />
+                        </div>
                       </div>
-                    </div>
+
+                      {activeTab === 'criticas' && (
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">Sistema</label>
+                          <select value={filterSistema} onChange={(e) => setFilterSistema(e.target.value)} className="w-full border p-2 rounded-lg text-sm bg-white">
+                            <option value="Todos">Todos os Sistemas</option>
+                            <option value="SoulMV">SoulMV</option>
+                            <option value="Easy Audit">Easy Audit</option>
+                            <option value="SAW">SAW</option>
+                            <option value="Hardware">Hardware</option>
+                          </select>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <div>
