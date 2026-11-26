@@ -65,20 +65,32 @@ const CHAMADOS_NTI_INICIAIS = [
   { codAtendimento: '', numChamado: '86.861', data_abertura: '2026-07-10', nomeSolicitante: 'Faturamento', emailSolicitante: 'faturamento@hospitalunimedcaruaru.com.br', criticaErro: 'Solicitação de Raspberry / Estação de Trabalho', sistema: 'Hardware', status: 'Aguardando TI', empresa: 'Hospital', convenio: 'Geral', usuario: 'NTI Import', observacao: 'Solicitado via ClickUp' }
 ];
 
-// Inicializa o Firestore diretamente no arquivo único, com fallback seguro caso não haja config injetada
+// Configuração do projeto Firebase do painel (a mesma de src/firebase.js).
+// Usada quando a Vercel não tem as variáveis VITE_FIREBASE_*; sem ela o painel abre sem banco e nada é salvo.
+const FIREBASE_CONFIG_PADRAO = {
+  apiKey: "AIzaSyCY7YrEnGARBWma4jskPEOyR-qadLDnew",
+  authDomain: "painel-faturamento-a2e0c.firebaseapp.com",
+  projectId: "painel-faturamento-a2e0c",
+  storageBucket: "painel-faturamento-a2e0c.firebasestorage.app",
+  messagingSenderId: "204243949389",
+  appId: "1:204243949389:web:6eecfc644b2846d4bcc904"
+};
+
+// Inicializa o Firestore diretamente no arquivo único
 let db = null;
 let auth = null;
 try {
+  const env = import.meta?.env || {};
   const rawConfig =
     typeof __firebase_config !== 'undefined'
       ? (typeof __firebase_config === 'string' ? JSON.parse(__firebase_config) : __firebase_config)
       : {
-          apiKey: import.meta?.env?.VITE_FIREBASE_API_KEY || '',
-          authDomain: import.meta?.env?.VITE_FIREBASE_AUTH_DOMAIN || '',
-          projectId: import.meta?.env?.VITE_FIREBASE_PROJECT_ID || '',
-          storageBucket: import.meta?.env?.VITE_FIREBASE_STORAGE_BUCKET || '',
-          messagingSenderId: import.meta?.env?.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-          appId: import.meta?.env?.VITE_FIREBASE_APP_ID || '',
+          apiKey: env.VITE_FIREBASE_API_KEY || FIREBASE_CONFIG_PADRAO.apiKey,
+          authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || FIREBASE_CONFIG_PADRAO.authDomain,
+          projectId: env.VITE_FIREBASE_PROJECT_ID || FIREBASE_CONFIG_PADRAO.projectId,
+          storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || FIREBASE_CONFIG_PADRAO.storageBucket,
+          messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID || FIREBASE_CONFIG_PADRAO.messagingSenderId,
+          appId: env.VITE_FIREBASE_APP_ID || FIREBASE_CONFIG_PADRAO.appId,
         };
 
   if (rawConfig && rawConfig.projectId) {
@@ -89,6 +101,12 @@ try {
 } catch (err) {
   console.warn('Firebase não inicializado neste ambiente; operando em modo local/contingência:', err);
 }
+
+// Data de hoje no fuso do computador (toISOString usa UTC e, depois das 21h, gravava o dia seguinte)
+const hojeLocalIso = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('inicio');
@@ -459,7 +477,7 @@ export default function App() {
   const handleOpenNewModal = () => {
     setEditingId(null);
     setFilePreview(null);
-    const dataHojeIso = new Date().toISOString().substring(0, 10);
+    const dataHojeIso = hojeLocalIso();
     if (activeTab === 'chamados') {
       const novoCodigoChamado = `CH-${Math.floor(100000 + Math.random() * 900000)}`;
       setFormData({ codChamado: novoCodigoChamado, prioridade: 'Média', sistema: 'SoulMV', tipoChamado: 'Falha', status: 'Pendente', data_abertura: dataHojeIso, nomeSolicitante: '', emailSolicitante: '' });
@@ -572,8 +590,12 @@ export default function App() {
     };
 
     try {
-      if (String(conclusionItem.id).startsWith('nti-') || !db) {
+      if (!db) {
         setItems(prev => prev.map(i => i.id === conclusionItem.id ? { ...i, ...updateData } : i));
+      } else if (String(conclusionItem.id).startsWith('nti-')) {
+        // Chamado da base fixa: grava no banco na primeira alteração (a base fixa deixa de aparecer pelo nº do chamado)
+        const { id, ...dadosBase } = conclusionItem;
+        await addDoc(collection(db, 'criticas'), { ...dadosBase, ...updateData });
       } else {
         await updateDoc(doc(db, activeTab, conclusionItem.id), updateData);
       }
@@ -611,8 +633,11 @@ export default function App() {
     try {
       const dataCriacao = formData.data_abertura ? `${formData.data_abertura}T00:00:00.000Z` : new Date().toISOString();
       if (editingId) {
-        if (String(editingId).startsWith('nti-') || !db) {
+        if (!db) {
           setItems(prev => prev.map(item => item.id === editingId ? { ...formData, id: editingId } : item));
+        } else if (String(editingId).startsWith('nti-')) {
+          const { id, ...dadosBase } = formData;
+          await addDoc(collection(db, 'criticas'), { ...dadosBase, createdAt: dadosBase.createdAt || dataCriacao });
         } else {
           const itemRef = doc(db, activeTab, editingId);
           const { id, ...dataToUpdate } = formData;
@@ -622,7 +647,7 @@ export default function App() {
         const newRecord = {
           ...formData,
           status: formData.status || 'Pendente',
-          data_abertura: formData.data_abertura || new Date().toISOString().substring(0, 10),
+          data_abertura: formData.data_abertura || hojeLocalIso(),
           createdAt: dataCriacao
         };
         if (!db) {
@@ -649,13 +674,17 @@ export default function App() {
         return;
       }
 
-      if (String(id).startsWith('nti-') || !db) {
+      if (!db) {
         setItems(prev => prev.map(item => item.id === id ? { ...item, status: newStatus } : item));
+      } else if (String(id).startsWith('nti-')) {
+        const { id: _idFixo, ...dadosBase } = targetItem;
+        await addDoc(collection(db, 'criticas'), { ...dadosBase, status: newStatus });
       } else {
         await updateDoc(doc(db, activeTab, id), { status: newStatus });
       }
     } catch (err) {
       console.error("Erro ao atualizar status:", err);
+      alert("Erro ao atualizar o status no banco de dados.");
     }
   };
 
@@ -912,6 +941,14 @@ export default function App() {
 
       {/* Conteúdo Principal */}
       <main className="flex-1 flex flex-col overflow-hidden min-w-0">
+        {!db && (
+          <div className="bg-red-50 border-b border-red-300 px-6 py-2.5 text-xs text-red-900 flex items-center gap-2 flex-shrink-0">
+            <AlertTriangle className="w-4 h-4 text-red-600 flex-shrink-0" />
+            <span>
+              <strong>Painel sem conexão com o banco de dados:</strong> o que for registrado agora não será salvo. Avise o Faturamento.
+            </span>
+          </div>
+        )}
         {permissionDenied && (
           <div className="bg-amber-50 border-b border-amber-300 px-6 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-4 flex-shrink-0">
             <div className="flex items-center gap-2">
