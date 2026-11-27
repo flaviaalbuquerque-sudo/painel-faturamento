@@ -108,6 +108,108 @@ const hojeLocalIso = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
+// ---------- Apoio à Visão geral (Proposta B) ----------
+const ABAS = [
+  { id: 'inicio', label: 'Visão geral' },
+  { id: 'criticas', label: 'Críticas e Erros (NTI)' },
+  { id: 'sem_valor', label: 'Proced. sem valor' },
+  { id: 'sem_tuss', label: 'Proced. sem TUSS' },
+  { id: 'chamados', label: 'Chamados internos' },
+];
+
+const TITULOS_MODULO = {
+  criticas: 'Críticas e Erros (NTI)',
+  sem_valor: 'Procedimentos sem valor',
+  sem_tuss: 'Procedimentos sem TUSS',
+  chamados: 'Chamados internos',
+};
+
+const SUBTITULOS_MODULO = {
+  criticas: 'chamados abertos no NTI',
+  sem_valor: 'prazo de atendimento de 48 h',
+  sem_tuss: 'prazo de atendimento de 24 h',
+  chamados: 'solicitações da equipe',
+};
+
+const STATUS_CORES = {
+  'Pendente': '#F59E0B',
+  'Em Andamento': '#2563EB',
+  'Aguardando TI': '#7C3AED',
+  'Aguardando Retorno': '#EA580C',
+  'Concluído': '#10B981',
+  'Cancelado': '#94A3B8',
+};
+
+const STATUS_ORDEM = ['Pendente', 'Em Andamento', 'Aguardando TI', 'Aguardando Retorno', 'Concluído', 'Cancelado'];
+
+const normStatus = (s) => {
+  const v = s || 'Pendente';
+  if (v === 'Aberto') return 'Pendente';
+  if (v === 'Em andamento') return 'Em Andamento';
+  return v;
+};
+
+const statusAtivo = (s) => !['Concluído', 'Cancelado'].includes(normStatus(s));
+
+const normSistema = (s) => {
+  const v = String(s || '').trim();
+  const k = v.toLowerCase().replace(/\s+/g, '');
+  if (!v) return 'Não informado';
+  if (k === 'easyaudit') return 'Easy Audit';
+  if (k === 'soulmv') return 'SoulMV';
+  return v;
+};
+
+// Dias desde a abertura, contados no fuso do computador
+const diasEmAberto = (item) => {
+  const ref = String(item?.data_abertura || item?.dtSolicitacao || item?.createdAt || '').substring(0, 10);
+  const m = ref.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const abertura = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const hoje = new Date();
+  hoje.setHours(0, 0, 0, 0);
+  return Math.max(0, Math.round((hoje - abertura) / 86400000));
+};
+
+const resumoModulo = (docs = []) => {
+  const porStatus = {};
+  const sistemas = {};
+  let ativos = 0, somaDias = 0, comDias = 0, maisDe180 = 0, maisAntigo = null;
+  docs.forEach((d) => {
+    const st = normStatus(d.status);
+    porStatus[st] = (porStatus[st] || 0) + 1;
+    if (!statusAtivo(st)) return;
+    ativos += 1;
+    const sis = normSistema(d.sistema);
+    sistemas[sis] = sistemas[sis] || { sistema: sis, total: 0, porStatus: {} };
+    sistemas[sis].total += 1;
+    sistemas[sis].porStatus[st] = (sistemas[sis].porStatus[st] || 0) + 1;
+    const dias = diasEmAberto(d);
+    if (dias !== null) {
+      somaDias += dias; comDias += 1;
+      if (dias > 180) maisDe180 += 1;
+      if (!maisAntigo || dias > maisAntigo.dias) maisAntigo = { ...d, dias };
+    }
+  });
+  return {
+    total: docs.length,
+    ativos,
+    porStatus,
+    porSistema: Object.values(sistemas).sort((a, b) => b.total - a.total),
+    mediaDias: comDias ? Math.round(somaDias / comDias) : null,
+    comDias,
+    maisDe180,
+    maisAntigo,
+  };
+};
+
+const FAIXAS_TEMPO = [
+  { label: 'até 90 dias', min: 0, max: 90, cor: '#9FD9BF' },
+  { label: '91 a 180', min: 91, max: 180, cor: '#34B27F' },
+  { label: '181 a 365', min: 181, max: 365, cor: '#0A7A55' },
+  { label: 'mais de 1 ano', min: 366, max: Infinity, cor: '#064E3B' },
+];
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('inicio');
   const [authReady, setAuthReady] = useState(!auth);
@@ -156,6 +258,12 @@ export default function App() {
     chamados: { total: 0, pendente: 0, andamento: 0, concluido: 0, altaPrioridade: 0 }
   });
 
+  // Registros completos por módulo (alimentam os gráficos da Visão geral)
+  const [colDocs, setColDocs] = useState({ criticas: [], sem_valor: [], sem_tuss: [], chamados: [] });
+  const [filterAntigos, setFilterAntigos] = useState(false);
+  const [isNovoMenuOpen, setIsNovoMenuOpen] = useState(false);
+  const novoMenuRef = useRef(null);
+
   // Estados dos Filtros Avançados
   const [filterStatus, setFilterStatus] = useState([]);
   const [isStatusDropdownOpen, setIsStatusDropdownOpen] = useState(false);
@@ -181,6 +289,9 @@ export default function App() {
       if (statusDropdownRef.current && !statusDropdownRef.current.contains(event.target)) {
         setIsStatusDropdownOpen(false);
       }
+      if (novoMenuRef.current && !novoMenuRef.current.contains(event.target)) {
+        setIsNovoMenuOpen(false);
+      }
     }
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
@@ -189,7 +300,7 @@ export default function App() {
   // Reseta a página para 1 ao mudar de aba ou alterar filtros
   useEffect(() => {
     setCurrentPage(1);
-  }, [activeTab, filterStatus, filterProfat, filterSistema, filterChamado, filterDateStart, filterDateEnd, showHistory]);
+  }, [activeTab, filterStatus, filterProfat, filterSistema, filterChamado, filterDateStart, filterDateEnd, showHistory, filterAntigos]);
 
   // Garante autenticação (anônima ou via token) antes de ler o Firestore
   useEffect(() => {
@@ -230,6 +341,7 @@ export default function App() {
         ...c,
         createdAt: c.data_abertura ? `${c.data_abertura}T00:00:00.000Z` : new Date().toISOString()
       }));
+      setColDocs({ criticas: importadosFormatados, sem_valor: [], sem_tuss: [], chamados: [] });
       setDashStats({
         criticas: {
           total: importadosFormatados.length,
@@ -307,6 +419,7 @@ export default function App() {
             ...prev,
             [colName]: { total, pendente, andamento, aguardandoTi, concluido, slaEstourado, altaPrioridade }
           }));
+          setColDocs(prev => ({ ...prev, [colName]: docs }));
         },
         (error) => {
           console.warn(`Modo offline/local ativado (${colName}):`, error.code || error.message);
@@ -474,11 +587,11 @@ export default function App() {
     }
   };
 
-  const handleOpenNewModal = () => {
+  const handleOpenNewModal = (aba = activeTab) => {
     setEditingId(null);
     setFilePreview(null);
     const dataHojeIso = hojeLocalIso();
-    if (activeTab === 'chamados') {
+    if (aba === 'chamados') {
       const novoCodigoChamado = `CH-${Math.floor(100000 + Math.random() * 900000)}`;
       setFormData({ codChamado: novoCodigoChamado, prioridade: 'Média', sistema: 'SoulMV', tipoChamado: 'Falha', status: 'Pendente', data_abertura: dataHojeIso, nomeSolicitante: '', emailSolicitante: '' });
     } else {
@@ -789,6 +902,11 @@ export default function App() {
       if (normalizeSistema(item.sistema) !== normalizeSistema(filterSistema)) return false;
     }
 
+    if (filterAntigos) {
+      const dias = diasEmAberto(item);
+      if (dias === null || dias <= 180) return false;
+    }
+
     const itemDate = (item.data_abertura || item.createdAt || '').substring(0, 10);
     if (filterDateStart && itemDate < filterDateStart) return false;
     if (filterDateEnd && itemDate > filterDateEnd) return false;
@@ -827,120 +945,102 @@ export default function App() {
     setFilterDateStart('');
     setFilterDateEnd('');
     setShowHistory(false);
+    setFilterAntigos(false);
     setSortConfig({ key: 'data_abertura', direction: 'desc' });
   };
+
+  const resumos = {
+    criticas: resumoModulo(colDocs.criticas),
+    sem_valor: resumoModulo(colDocs.sem_valor),
+    sem_tuss: resumoModulo(colDocs.sem_tuss),
+    chamados: resumoModulo(colDocs.chamados),
+  };
+  const somaStatus = (st) => Object.values(resumos).reduce((acc, r) => acc + (r.porStatus[st] || 0), 0);
+  const kpisGerais = [
+    { label: 'Demandas ativas', valor: Object.values(resumos).reduce((acc, r) => acc + r.ativos, 0), sub: 'todos os módulos', cor: '#4A5A54' },
+    { label: 'Pendentes', valor: somaStatus('Pendente'), sub: 'aguardando atendimento', cor: '#92400E' },
+    { label: 'Em andamento', valor: somaStatus('Em Andamento'), sub: 'em tratativa técnica', cor: '#1E40AF' },
+    { label: 'Aguardando TI', valor: somaStatus('Aguardando TI'), sub: 'dependem do NTI', cor: '#5B21B6' },
+    { label: 'Concluídas', valor: somaStatus('Concluído'), sub: 'histórico total', cor: '#065F46' },
+  ];
+  const rNti = resumos.criticas;
+  const maxSistema = Math.max(1, ...rNti.porSistema.map((x) => x.total));
+  const faixasTempo = FAIXAS_TEMPO.map((f) => ({
+    ...f,
+    qtd: colDocs.criticas.filter((d) => {
+      if (!statusAtivo(d.status)) return false;
+      const dias = diasEmAberto(d);
+      return dias !== null && dias >= f.min && dias <= f.max;
+    }).length,
+  }));
+  const maxFaixa = Math.max(1, ...faixasTempo.map((f) => f.qtd));
+  const hojeFormatado = new Date().toLocaleDateString('pt-BR');
+  const resumoAtual = activeTab !== 'inicio' ? resumoModulo(items) : null;
+  const slaHoras = activeTab === 'sem_valor' ? 48 : activeTab === 'sem_tuss' ? 24 : null;
+  const prazoAtual = slaHoras
+    ? items.filter((i) => statusAtivo(i.status)).reduce((acc, i) => {
+        const sla = getSLAStatus(i.dtSolicitacao, slaHoras);
+        if (!sla) acc.semData += 1;
+        else if (sla.label.startsWith('SLA Estourado')) acc.estourado += 1;
+        else if (sla.label.startsWith('Atenção')) acc.atencao += 1;
+        else acc.dentro += 1;
+        return acc;
+      }, { dentro: 0, atencao: 0, estourado: 0, semData: 0 })
+    : null;
+  const filtroAtivosLigado = !showHistory && filterStatus.length === 0 && !filterAntigos && filterSistema === 'Todos';
+  const filtroConcluidosLigado = filterStatus.length === 1 && filterStatus[0] === 'Concluído';
 
   const totalPendenciasGeral = dashStats.criticas.pendente + dashStats.sem_valor.pendente + dashStats.sem_tuss.pendente + dashStats.chamados.pendente;
   const totalEmAndamentoGeral = dashStats.criticas.andamento + dashStats.sem_valor.andamento + dashStats.sem_tuss.andamento + dashStats.chamados.andamento;
   const totalConcluidosGeral = dashStats.criticas.concluido + dashStats.sem_valor.concluido + dashStats.sem_tuss.concluido + dashStats.chamados.concluido;
 
   return (
-    <div className="flex h-screen bg-slate-100 text-slate-800 font-sans">
-      {/* Sidebar Lateral */}
-      <aside className="w-64 bg-emerald-950 text-white flex flex-col justify-between shadow-xl flex-shrink-0">
-        <div>
-          <div className="p-6 border-b border-emerald-900 flex flex-col items-start gap-2">
-            <img 
-              src="/logo-unimed.png" 
-              alt="Unimed Caruaru" 
-              className="h-10 w-auto object-contain mb-1"
-              onError={(e) => { e.target.style.display = 'none'; }} 
-            />
-            <h1 className="text-xl font-bold text-emerald-400 flex items-center gap-2">
-              <ShieldAlert className="w-6 h-6 text-emerald-400" /> Faturamento
-            </h1>
-            <p className="text-xs text-emerald-200/70 font-medium">Painel Operacional e Chamados Internos</p>
+    <div className="flex flex-col h-screen bg-[#F3F5F4] text-[#12211B] font-sans print:h-auto print:bg-white">
+      {/* Cabeçalho */}
+      <header className="bg-[#0A5F55] text-white flex-shrink-0">
+        <div className="max-w-[1280px] mx-auto px-6 md:px-8 py-3.5 flex flex-wrap items-center gap-5">
+          <img
+            src="/logo-unimed.png"
+            alt="Unimed Caruaru"
+            className="h-9 w-auto rounded-md ring-1 ring-white/40"
+            onError={(e) => { e.target.style.display = 'none'; }}
+          />
+          <div className="flex-1 min-w-[200px]">
+            <div className="font-display font-bold text-[17px] leading-tight">Gestão do Faturamento</div>
+            <div className="text-xs text-[#BFE3D6]">Painel operacional e chamados internos</div>
           </div>
-
-          <div className="p-4 border-b border-emerald-900/50">
-            <button
-              onClick={toggleNotifications}
-              className={`w-full text-xs font-semibold px-3 py-2 rounded-lg flex items-center justify-center gap-2 transition ${
-                notificationsEnabled 
-                  ? 'bg-emerald-800 text-emerald-200 border border-emerald-700' 
-                  : 'bg-emerald-900/80 hover:bg-emerald-800 text-emerald-300 border border-emerald-800'
-              }`}
-            >
-              {notificationsEnabled ? <BellRing className="w-4 h-4 text-emerald-300 animate-pulse" /> : <Bell className="w-4 h-4" />}
-              {notificationsEnabled ? 'Alertas Ativos' : 'Ativar Alerta de Demandas'}
-            </button>
-          </div>
-
-          <nav className="p-4 space-y-2">
-            <button
-              onClick={() => { setActiveTab('inicio'); clearFilters(); }}
-              className={`w-full flex items-center justify-between p-3 rounded-lg text-sm font-medium transition ${
-                activeTab === 'inicio' ? 'bg-emerald-600 text-white shadow' : 'text-emerald-100 hover:bg-emerald-900'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Home className="w-5 h-5 text-emerald-300" />
-                <span>Página Principal</span>
-              </div>
-              <ChevronRight className="w-4 h-4 opacity-50" />
-            </button>
-
-            <button
-              onClick={() => { setActiveTab('criticas'); clearFilters(); }}
-              className={`w-full flex items-center justify-between p-3 rounded-lg text-sm font-medium transition ${
-                activeTab === 'criticas' ? 'bg-emerald-600 text-white shadow' : 'text-emerald-100 hover:bg-emerald-900'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <AlertTriangle className="w-5 h-5 text-amber-400" />
-                <span>Críticas e Erros (NTI)</span>
-              </div>
-              <ChevronRight className="w-4 h-4 opacity-50" />
-            </button>
-
-            <button
-              onClick={() => { setActiveTab('sem_valor'); clearFilters(); }}
-              className={`w-full flex items-center justify-between p-3 rounded-lg text-sm font-medium transition ${
-                activeTab === 'sem_valor' ? 'bg-emerald-600 text-white shadow' : 'text-emerald-100 hover:bg-emerald-900'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Clock className="w-5 h-5 text-emerald-300" />
-                <span>Proced. Sem Valor</span>
-              </div>
-              <ChevronRight className="w-4 h-4 opacity-50" />
-            </button>
-
-            <button
-              onClick={() => { setActiveTab('sem_tuss'); clearFilters(); }}
-              className={`w-full flex items-center justify-between p-3 rounded-lg text-sm font-medium transition ${
-                activeTab === 'sem_tuss' ? 'bg-emerald-600 text-white shadow' : 'text-emerald-100 hover:bg-emerald-900'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <FileCode className="w-5 h-5 text-emerald-400" />
-                <span>Proced. Sem TUSS</span>
-              </div>
-              <ChevronRight className="w-4 h-4 opacity-50" />
-            </button>
-
-            <button
-              onClick={() => { setActiveTab('chamados'); clearFilters(); }}
-              className={`w-full flex items-center justify-between p-3 rounded-lg text-sm font-medium transition ${
-                activeTab === 'chamados' ? 'bg-emerald-600 text-white shadow' : 'text-emerald-100 hover:bg-emerald-900'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <MessageSquare className="w-5 h-5 text-emerald-300" />
-                <span>Chamados Internos</span>
-              </div>
-              <ChevronRight className="w-4 h-4 opacity-50" />
-            </button>
-          </nav>
+          <button
+            onClick={toggleNotifications}
+            className={`print:hidden h-10 px-3.5 rounded-lg text-[13px] font-semibold flex items-center gap-2 transition ${
+              notificationsEnabled ? 'bg-white text-[#0A5F55]' : 'bg-white/10 hover:bg-white/20 text-[#E3F4EC]'
+            }`}
+          >
+            {notificationsEnabled ? <BellRing className="w-4 h-4" /> : <Bell className="w-4 h-4" />}
+            {notificationsEnabled ? 'Alertas ativos' : 'Ativar alertas'}
+          </button>
         </div>
+      </header>
 
-        <div className="p-4 border-t border-emerald-900 text-xs text-emerald-400/60 text-center font-medium">
-          Unimed Caruaru • Faturamento
+      {/* Abas dos módulos */}
+      <nav aria-label="Módulos" className="bg-white border-b border-[#DDE5E1] flex-shrink-0 print:hidden">
+        <div className="max-w-[1280px] mx-auto px-6 md:px-8 flex flex-wrap gap-1 text-sm font-semibold">
+          {ABAS.map((aba) => (
+            <button
+              key={aba.id}
+              onClick={() => { setActiveTab(aba.id); clearFilters(); }}
+              aria-current={activeTab === aba.id ? 'page' : undefined}
+              className={`px-3.5 pt-3.5 pb-3 border-b-[3px] transition ${
+                activeTab === aba.id ? 'border-[#00995D] text-[#0A5F55]' : 'border-transparent text-[#4A5A54] hover:text-[#0A5F55]'
+              }`}
+            >
+              {aba.label}
+            </button>
+          ))}
         </div>
-      </aside>
+      </nav>
 
       {/* Conteúdo Principal */}
-      <main className="flex-1 flex flex-col overflow-hidden min-w-0">
+      <main className="flex-1 flex flex-col overflow-hidden min-w-0 print:overflow-visible">
         {!db && (
           <div className="bg-red-50 border-b border-red-300 px-6 py-2.5 text-xs text-red-900 flex items-center gap-2 flex-shrink-0">
             <AlertTriangle className="w-4 h-4 text-red-600 flex-shrink-0" />
@@ -965,173 +1065,203 @@ export default function App() {
         
         {/* PÁGINA PRINCIPAL */}
         {activeTab === 'inicio' ? (
-          <div className="flex-1 overflow-y-auto p-8 space-y-8 bg-slate-50">
-            <div className="bg-gradient-to-r from-emerald-900 to-emerald-800 rounded-2xl p-8 text-white shadow-lg flex flex-col md:flex-row items-center justify-between gap-6">
-              <div className="space-y-3 max-w-2xl">
-                <div className="inline-flex items-center gap-2 bg-emerald-700/50 px-3 py-1 rounded-full text-xs font-semibold text-emerald-200 border border-emerald-600">
-                  <ShieldAlert className="w-4 h-4 text-emerald-300" /> Gestão Integrada do Faturamento
-                </div>
-                <h1 className="text-3xl font-extrabold tracking-tight">Painel Operacional & Chamados Internos</h1>
-                <p className="text-emerald-100/90 text-sm leading-relaxed">
-                  Bem-vindo à central de inteligência e acompanhamento do Faturamento da Unimed Caruaru.
-                </p>
+          <div className="flex-1 overflow-y-auto print:overflow-visible">
+          <div className="max-w-[1280px] mx-auto px-6 md:px-8 pt-7 pb-12 space-y-5">
+            {/* Título */}
+            <div className="flex flex-wrap items-end gap-4">
+              <div className="flex-1 min-w-[280px]">
+                <h1 className="font-display font-extrabold text-[26px] tracking-tight">Visão geral das demandas</h1>
+                <p className="text-sm text-[#4A5A54] mt-1">Posição de {hojeFormatado}, atualizada em tempo real</p>
               </div>
-              <div className="bg-white/10 backdrop-blur-md p-6 rounded-2xl border border-white/10 text-center min-w-[220px]">
-                <img src="/logo-unimed.png" alt="Unimed Caruaru" className="h-12 mx-auto mb-2 object-contain filter drop-shadow" onError={(e) => e.target.style.display = 'none'} />
-                <span className="text-xs font-bold text-emerald-200 block uppercase tracking-wider">Unimed Caruaru</span>
+              <button
+                onClick={() => window.print()}
+                className="print:hidden h-11 px-4 border border-[#C9D6D0] rounded-lg bg-white hover:bg-[#F8FAF9] text-sm font-semibold flex items-center gap-2 transition"
+              >
+                <Download className="w-4 h-4" /> Exportar resumo em PDF
+              </button>
+              <div className="relative print:hidden" ref={novoMenuRef}>
+                <button
+                  onClick={() => setIsNovoMenuOpen((v) => !v)}
+                  aria-expanded={isNovoMenuOpen}
+                  className="h-11 px-[18px] rounded-lg bg-[#00995D] hover:bg-[#00804E] text-white text-sm font-semibold flex items-center gap-2 transition"
+                >
+                  <PlusCircle className="w-4 h-4" /> Novo registro <ChevronDown className="w-4 h-4" />
+                </button>
+                {isNovoMenuOpen && (
+                  <div className="absolute right-0 mt-2 w-64 bg-white border border-[#DDE5E1] rounded-xl shadow-xl p-1.5 z-30">
+                    {ABAS.filter((a) => a.id !== 'inicio').map((a) => (
+                      <button
+                        key={a.id}
+                        onClick={() => { setIsNovoMenuOpen(false); clearFilters(); setActiveTab(a.id); handleOpenNewModal(a.id); }}
+                        className="w-full text-left px-3 py-2.5 rounded-lg text-sm font-medium hover:bg-[#F3F5F4]"
+                      >
+                        {a.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* DASHBOARD EM TEMPO REAL */}
-            <div className="space-y-4">
-              <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2">
-                <BarChart3 className="w-5 h-5 text-emerald-600" /> Status Geral das Demandas (Tempo Real)
-              </h2>
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                <div className="bg-white p-5 rounded-2xl border border-amber-200 shadow-sm flex items-center justify-between">
-                  <div>
-                    <span className="text-xs font-bold text-amber-700 uppercase tracking-wider block">Total Pendências</span>
-                    <span className="text-3xl font-extrabold text-amber-950">{totalPendenciasGeral}</span>
-                    <span className="text-xs text-slate-500 block mt-1">Aguardando atendimento</span>
-                  </div>
-                  <div className="p-3 bg-amber-50 text-amber-600 rounded-xl border border-amber-200">
-                    <Clock className="w-7 h-7" />
-                  </div>
+            {/* Indicadores */}
+            <section aria-label="Indicadores" className="grid grid-cols-2 md:grid-cols-5 gap-px bg-[#DDE5E1] border border-[#DDE5E1] rounded-xl overflow-hidden">
+              {kpisGerais.map((k) => (
+                <div key={k.label} className="bg-white px-5 py-[18px] last:col-span-2 md:last:col-span-1">
+                  <div className="text-xs font-semibold uppercase tracking-wider" style={{ color: k.cor }}>{k.label}</div>
+                  <div className="font-display font-extrabold text-[34px] leading-tight mt-1.5">{k.valor}</div>
+                  <div className="text-xs text-[#4A5A54]">{k.sub}</div>
                 </div>
+              ))}
+            </section>
 
-                <div className="bg-white p-5 rounded-2xl border border-blue-200 shadow-sm flex items-center justify-between">
-                  <div>
-                    <span className="text-xs font-bold text-blue-700 uppercase tracking-wider block">Em Andamento</span>
-                    <span className="text-3xl font-extrabold text-blue-950">{totalEmAndamentoGeral}</span>
-                    <span className="text-xs text-slate-500 block mt-1">Em tratativa técnica</span>
-                  </div>
-                  <div className="p-3 bg-blue-50 text-blue-600 rounded-xl border border-blue-200">
-                    <Activity className="w-7 h-7" />
-                  </div>
+            {/* Alerta de chamados antigos */}
+            {rNti.maisDe180 > 0 && (
+              <div className="flex flex-wrap items-center gap-3.5 px-[18px] py-3.5 bg-[#FFF7ED] border border-[#FDD9B5] rounded-xl">
+                <Clock className="w-[22px] h-[22px] text-[#C2410C] flex-shrink-0" />
+                <div className="flex-1 min-w-[280px] text-sm text-[#7C2D12]">
+                  <b>{rNti.maisDe180} dos {rNti.ativos} chamados NTI ativos estão abertos há mais de 6 meses.</b>
+                  {rNti.maisAntigo && (
+                    <> O mais antigo{rNti.maisAntigo.numChamado ? `, nº ${rNti.maisAntigo.numChamado}` : ''} ({String(rNti.maisAntigo.criticaErro || 'sem descrição').slice(0, 70)}{String(rNti.maisAntigo.criticaErro || '').length > 70 ? '…' : ''}), está aberto há {rNti.maisAntigo.dias} dias.</>
+                  )}
                 </div>
-
-                <div className="bg-white p-5 rounded-2xl border border-emerald-200 shadow-sm flex items-center justify-between">
-                  <div>
-                    <span className="text-xs font-bold text-emerald-700 uppercase tracking-wider block">Concluídos (Histórico)</span>
-                    <span className="text-3xl font-extrabold text-emerald-950">{totalConcluidosGeral}</span>
-                    <span className="text-xs text-slate-500 block mt-1">Demandas finalizadas</span>
-                  </div>
-                  <div className="p-3 bg-emerald-50 text-emerald-600 rounded-xl border border-emerald-200">
-                    <CheckCircle className="w-7 h-7" />
-                  </div>
-                </div>
+                <button
+                  onClick={() => { clearFilters(); setActiveTab('criticas'); setFilterAntigos(true); }}
+                  className="print:hidden text-[13px] font-semibold text-[#9A3412] hover:underline"
+                >
+                  Ver chamados →
+                </button>
               </div>
+            )}
 
-              {/* Detalhamento por Módulo */}
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-2">
-                  <div className="flex justify-between items-center border-b pb-2">
-                    <span className="font-bold text-xs text-slate-800">Críticas e Erros (Chamados NTI)</span>
-                    <span className="text-xs font-mono font-bold bg-slate-100 px-2 py-0.5 rounded">{dashStats.criticas.total} total</span>
-                  </div>
-                  <div className="text-xs space-y-1 text-slate-600">
-                    <div className="flex justify-between"><span>Pendentes:</span> <strong className="text-amber-600">{dashStats.criticas.pendente}</strong></div>
-                    <div className="flex justify-between"><span>Em Andamento:</span> <strong className="text-blue-600">{dashStats.criticas.andamento}</strong></div>
-                    <div className="flex justify-between"><span>Aguardando TI:</span> <strong className="text-purple-600">{dashStats.criticas.aguardandoTi}</strong></div>
-                    <div className="flex justify-between"><span>Concluídos:</span> <strong className="text-emerald-600">{dashStats.criticas.concluido}</strong></div>
-                  </div>
+            {/* Gráficos */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <section aria-labelledby="graf-sistema" className="bg-white border border-[#DDE5E1] rounded-xl px-[22px] py-5 flex flex-col gap-4">
+                <div>
+                  <h2 id="graf-sistema" className="font-display font-bold text-base">Chamados NTI por sistema</h2>
+                  <p className="text-xs text-[#4A5A54] mt-0.5">Chamados ativos de Críticas e Erros · {rNti.ativos}</p>
                 </div>
-
-                <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-2">
-                  <div className="flex justify-between items-center border-b pb-2">
-                    <span className="font-bold text-xs text-slate-800">Proced. Sem Valor (SLA 48h)</span>
-                    <span className="text-xs font-mono font-bold bg-slate-100 px-2 py-0.5 rounded">{dashStats.sem_valor.total} total</span>
+                {rNti.porSistema.length === 0 ? (
+                  <p className="text-sm text-[#4A5A54]">Nenhum chamado ativo.</p>
+                ) : (
+                  <div className="flex flex-col gap-3.5 text-[13px]">
+                    {rNti.porSistema.map((sis) => {
+                      const partes = STATUS_ORDEM.filter((st) => sis.porStatus[st]);
+                      return (
+                        <div key={sis.sistema} className="grid grid-cols-[100px_1fr_32px] gap-2.5 items-center">
+                          <span className="truncate" title={sis.sistema}>{sis.sistema}</span>
+                          <div
+                            className="flex h-[22px] gap-0.5"
+                            style={{ width: `${Math.max(4, (sis.total / maxSistema) * 100)}%` }}
+                            role="img"
+                            aria-label={`${sis.sistema}: ${partes.map((st) => `${sis.porStatus[st]} ${st.toLowerCase()}`).join(', ')}`}
+                          >
+                            {partes.map((st, idx) => (
+                              <div
+                                key={st}
+                                title={`${st}: ${sis.porStatus[st]}`}
+                                className={`${idx === 0 ? 'rounded-l' : ''} ${idx === partes.length - 1 ? 'rounded-r' : ''}`}
+                                style={{ flex: `${sis.porStatus[st]} 1 0%`, background: STATUS_CORES[st] }}
+                              />
+                            ))}
+                          </div>
+                          <b className="text-right">{sis.total}</b>
+                        </div>
+                      );
+                    })}
                   </div>
-                  <div className="text-xs space-y-1 text-slate-600">
-                    <div className="flex justify-between"><span>Pendentes:</span> <strong className="text-amber-600">{dashStats.sem_valor.pendente}</strong></div>
-                    <div className="flex justify-between"><span>SLA Estourado (+48h):</span> <strong className="text-red-600">{dashStats.sem_valor.slaEstourado}</strong></div>
-                    <div className="flex justify-between"><span>Concluídos:</span> <strong className="text-emerald-600">{dashStats.sem_valor.concluido}</strong></div>
-                  </div>
-                </div>
-
-                <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-2">
-                  <div className="flex justify-between items-center border-b pb-2">
-                    <span className="font-bold text-xs text-slate-800">Proced. Sem TUSS (SLA 24h)</span>
-                    <span className="text-xs font-mono font-bold bg-slate-100 px-2 py-0.5 rounded">{dashStats.sem_tuss.total} total</span>
-                  </div>
-                  <div className="text-xs space-y-1 text-slate-600">
-                    <div className="flex justify-between"><span>Pendentes:</span> <strong className="text-amber-600">{dashStats.sem_tuss.pendente}</strong></div>
-                    <div className="flex justify-between"><span>SLA Estourado (+24h):</span> <strong className="text-red-600">{dashStats.sem_tuss.slaEstourado}</strong></div>
-                    <div className="flex justify-between"><span>Concluídos:</span> <strong className="text-emerald-600">{dashStats.sem_tuss.concluido}</strong></div>
-                  </div>
-                </div>
-
-                <div className="bg-emerald-50/70 p-4 rounded-xl border border-emerald-300 shadow-sm space-y-2">
-                  <div className="flex justify-between items-center border-b border-emerald-200 pb-2">
-                    <span className="font-bold text-xs text-emerald-900 flex items-center gap-1">
-                      <MessageSquare className="w-3.5 h-3.5 text-emerald-600" /> Chamados Internos
+                )}
+                <div className="flex flex-wrap gap-4 text-xs text-[#4A5A54] mt-auto">
+                  {STATUS_ORDEM.filter((st) => statusAtivo(st) && rNti.porSistema.some((x) => x.porStatus[st])).map((st) => (
+                    <span key={st} className="flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-sm" style={{ background: STATUS_CORES[st] }} />{st === 'Em Andamento' ? 'Em andamento' : st}
                     </span>
-                    <span className="text-xs font-mono font-bold bg-emerald-200 text-emerald-900 px-2 py-0.5 rounded">{dashStats.chamados.total} total</span>
-                  </div>
-                  <div className="text-xs space-y-1 text-slate-700">
-                    <div className="flex justify-between"><span>Pendentes:</span> <strong className="text-amber-700">{dashStats.chamados.pendente}</strong></div>
-                    <div className="flex justify-between"><span>Alta Prioridade:</span> <strong className="text-red-600">{dashStats.chamados.altaPrioridade}</strong></div>
-                    <div className="flex justify-between"><span>Concluídos:</span> <strong className="text-emerald-700">{dashStats.chamados.concluido}</strong></div>
-                  </div>
+                  ))}
                 </div>
-              </div>
+              </section>
+
+              <section aria-labelledby="graf-tempo" className="bg-white border border-[#DDE5E1] rounded-xl px-[22px] py-5 flex flex-col gap-4">
+                <div>
+                  <h2 id="graf-tempo" className="font-display font-bold text-base">Tempo em aberto</h2>
+                  <p className="text-xs text-[#4A5A54] mt-0.5">Chamados NTI ativos por faixa de dias</p>
+                </div>
+                <div className="grid grid-cols-4 gap-4 items-end h-[190px] px-1.5 border-b border-[#DDE5E1]">
+                  {faixasTempo.map((f) => (
+                    <div key={f.label} className="flex flex-col items-center gap-1.5">
+                      <b className="text-[13px]">{f.qtd}</b>
+                      <div
+                        className="w-full rounded-t"
+                        style={{ height: `${f.qtd ? Math.max(6, (f.qtd / maxFaixa) * 158) : 2}px`, background: f.cor }}
+                        role="img"
+                        aria-label={`${f.label}: ${f.qtd} chamados`}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="grid grid-cols-4 gap-4 px-1.5 text-xs text-[#4A5A54] text-center">
+                  {faixasTempo.map((f) => <span key={f.label}>{f.label}</span>)}
+                </div>
+              </section>
             </div>
 
-            {/* Atalhos Rápidos */}
-            <div>
-              <h2 className="text-xl font-bold text-slate-800 mb-4 flex items-center gap-2">
-                <ArrowRight className="w-5 h-5 text-emerald-600" /> Módulos Operacionais
-              </h2>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-                <div onClick={() => setActiveTab('criticas')} className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm hover:shadow-md hover:border-emerald-500 transition cursor-pointer group flex flex-col justify-between">
-                  <div>
-                    <div className="w-12 h-12 rounded-lg bg-amber-50 border border-amber-200 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                      <AlertTriangle className="w-6 h-6 text-amber-600" />
-                    </div>
-                    <h3 className="font-bold text-slate-800 text-lg group-hover:text-emerald-700 transition">Críticas e Erros (NTI)</h3>
-                    <p className="text-xs text-slate-500 mt-2 leading-relaxed">Acompanhamento ativo e biblioteca de consulta de chamados NTI.</p>
-                  </div>
-                  <span className="text-xs font-bold text-emerald-600 mt-4 flex items-center gap-1 group-hover:underline">Acessar Módulo <ChevronRight className="w-3.5 h-3.5" /></span>
-                </div>
-
-                <div onClick={() => setActiveTab('sem_valor')} className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm hover:shadow-md hover:border-emerald-500 transition cursor-pointer group flex flex-col justify-between">
-                  <div>
-                    <div className="w-12 h-12 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                      <Clock className="w-6 h-6 text-emerald-600" />
-                    </div>
-                    <h3 className="font-bold text-slate-800 text-lg group-hover:text-emerald-700 transition">Proced. Sem Valor</h3>
-                    <p className="text-xs text-slate-500 mt-2 leading-relaxed">Procedimentos sem precificação com alerta de SLA de 48 horas.</p>
-                  </div>
-                  <span className="text-xs font-bold text-emerald-600 mt-4 flex items-center gap-1 group-hover:underline">Acessar Módulo <ChevronRight className="w-3.5 h-3.5" /></span>
-                </div>
-
-                <div onClick={() => setActiveTab('sem_tuss')} className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm hover:shadow-md hover:border-emerald-500 transition cursor-pointer group flex flex-col justify-between">
-                  <div>
-                    <div className="w-12 h-12 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                      <FileCode className="w-6 h-6 text-blue-600" />
-                    </div>
-                    <h3 className="font-bold text-slate-800 text-lg group-hover:text-emerald-700 transition">Proced. Sem TUSS</h3>
-                    <p className="text-xs text-slate-500 mt-2 leading-relaxed">Depara de códigos PROFAT com tabelas XML, TUSS, Mat./Med. e SLA 24h.</p>
-                  </div>
-                  <span className="text-xs font-bold text-emerald-600 mt-4 flex items-center gap-1 group-hover:underline">Acessar Módulo <ChevronRight className="w-3.5 h-3.5" /></span>
-                </div>
-
-                <div onClick={() => setActiveTab('chamados')} className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm hover:shadow-md hover:border-emerald-500 transition cursor-pointer group flex flex-col justify-between">
-                  <div>
-                    <div className="w-12 h-12 rounded-lg bg-purple-50 border border-purple-200 flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                      <MessageSquare className="w-6 h-6 text-purple-600" />
-                    </div>
-                    <h3 className="font-bold text-slate-800 text-lg group-hover:text-emerald-700 transition">Chamados Internos</h3>
-                    <p className="text-xs text-slate-500 mt-2 leading-relaxed">Central de chamados da equipe com código único e suporte a anexos.</p>
-                  </div>
-                  <span className="text-xs font-bold text-emerald-600 mt-4 flex items-center gap-1 group-hover:underline">Acessar Módulo <ChevronRight className="w-3.5 h-3.5" /></span>
-                </div>
+            {/* Situação por módulo */}
+            <section aria-labelledby="sit-modulo" className="bg-white border border-[#DDE5E1] rounded-xl overflow-hidden">
+              <h2 id="sit-modulo" className="font-display font-bold text-base px-[22px] py-4 border-b border-[#DDE5E1]">Situação por módulo</h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm min-w-[720px]">
+                  <thead>
+                    <tr className="text-left text-xs text-[#4A5A54] uppercase tracking-wider bg-[#F8FAF9]">
+                      <th className="px-[22px] py-2.5 font-semibold">Módulo</th>
+                      <th className="px-4 py-2.5 font-semibold">Total</th>
+                      <th className="px-4 py-2.5 font-semibold">Pendentes</th>
+                      <th className="px-4 py-2.5 font-semibold">Em andamento</th>
+                      <th className="px-4 py-2.5 font-semibold">Concluídos</th>
+                      <th className="px-[22px] py-2.5 font-semibold">Prazo</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {['criticas', 'sem_valor', 'sem_tuss', 'chamados'].map((mod) => {
+                      const r = resumos[mod];
+                      const aguardTi = r.porStatus['Aguardando TI'] || 0;
+                      let prazo;
+                      if (mod === 'sem_valor' || mod === 'sem_tuss') {
+                        const est = dashStats[mod].slaEstourado || 0;
+                        const h = mod === 'sem_valor' ? 48 : 24;
+                        prazo = est > 0
+                          ? <span className="px-2.5 py-0.5 rounded-full bg-[#FEE2E2] text-[#991B1B] text-xs font-semibold">{h} h · {est} estourado{est > 1 ? 's' : ''}</span>
+                          : <span className="px-2.5 py-0.5 rounded-full bg-[#D1FAE5] text-[#065F46] text-xs font-semibold">{h} h · nenhum estourado</span>;
+                      } else if (mod === 'chamados') {
+                        const alta = dashStats.chamados.altaPrioridade || 0;
+                        prazo = alta > 0
+                          ? <span className="px-2.5 py-0.5 rounded-full bg-[#FEE2E2] text-[#991B1B] text-xs font-semibold">{alta} de alta prioridade</span>
+                          : <span className="text-[#4A5A54]">sem alta prioridade</span>;
+                      } else {
+                        prazo = <span className="text-[#4A5A54]">sem prazo definido</span>;
+                      }
+                      return (
+                        <tr key={mod} className="border-t border-[#EDF1EF]">
+                          <td className="px-[22px] py-3">
+                            <button onClick={() => { setActiveTab(mod); clearFilters(); }} className="font-semibold text-left hover:text-[#00804E] hover:underline">
+                              {TITULOS_MODULO[mod]}
+                            </button>
+                          </td>
+                          <td className="px-4 py-3">{r.total}</td>
+                          <td className="px-4 py-3">{r.porStatus['Pendente'] || 0}</td>
+                          <td className="px-4 py-3">
+                            {r.porStatus['Em Andamento'] || 0}
+                            {aguardTi > 0 && <span className="text-[#4A5A54]"> + {aguardTi} aguard. TI</span>}
+                          </td>
+                          <td className="px-4 py-3">{r.porStatus['Concluído'] || 0}</td>
+                          <td className="px-[22px] py-3">{prazo}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
-            </div>
+            </section>
 
             {/* Canal de Sugestões / Feedback */}
-            <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm max-w-3xl">
+            <div className="bg-white rounded-xl p-6 border border-[#DDE5E1] max-w-3xl print:hidden">
               <div className="flex items-center gap-3 border-b pb-4 mb-4">
                 <div className="p-3 bg-emerald-100 text-emerald-800 rounded-xl">
                   <Mail className="w-6 h-6" />
@@ -1175,43 +1305,113 @@ export default function App() {
 
                 <div className="flex justify-between items-center pt-2">
                   <span className="text-xs text-slate-400">Destinatário: flavia.albuquerque@hospitalunimedcaruaru.com.br</span>
-                  <button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm px-5 py-2.5 rounded-lg shadow flex items-center gap-2 transition">
+                  <button type="submit" className="bg-[#00995D] hover:bg-[#00804E] text-white font-semibold text-sm px-5 py-2.5 rounded-lg shadow flex items-center gap-2 transition">
                     <Send className="w-4 h-4" /> Enviar no Gmail
                   </button>
                 </div>
               </form>
             </div>
           </div>
+          </div>
         ) : (
           /* TABELAS E FILTROS */
           <>
-            <header className="bg-white border-b px-8 py-5 flex justify-between items-center shadow-sm flex-shrink-0">
-              <div>
-                <h2 className="text-2xl font-bold text-slate-800">
-                  {activeTab === 'criticas' && 'Gestão de Críticas e Erros (Chamados NTI)'}
-                  {activeTab === 'sem_valor' && 'Procedimentos Sem Valor (Alerta SLA 48h)'}
-                  {activeTab === 'sem_tuss' && 'Procedimentos Sem TUSS (Alerta SLA 24h & Mat./Med.)'}
-                  {activeTab === 'chamados' && 'Central de Chamados e Suporte Interno'}
-                </h2>
-                <p className="text-sm text-slate-500">
-                  {activeTab === 'criticas' ? 'Acompanhamento dinâmico da operação e biblioteca de busca do NTI' : 
-                   activeTab === 'chamados' ? 'Abertura, controle e acompanhamento de solicitações internas' : 
-                   'Acompanhamento e resolução de pendências do setor'}
-                </p>
+            <div className="flex-1 overflow-y-auto print:overflow-visible">
+            <div className="max-w-[1280px] mx-auto px-6 md:px-8 pt-7 pb-12 space-y-5">
+              {/* Título do módulo */}
+              <div className="flex flex-wrap items-end gap-4">
+                <div className="flex-1 min-w-[280px]">
+                  <h1 className="font-display font-extrabold text-[26px] tracking-tight">{TITULOS_MODULO[activeTab]}</h1>
+                  <p className="text-sm text-[#4A5A54] mt-1">
+                    {resumoAtual.total} registros · {resumoAtual.ativos} ativos · {SUBTITULOS_MODULO[activeTab]}
+                  </p>
+                </div>
+                <button
+                  onClick={() => handleOpenNewModal()}
+                  className="print:hidden h-11 px-[18px] rounded-lg bg-[#00995D] hover:bg-[#00804E] text-white text-sm font-semibold flex items-center gap-2 transition"
+                >
+                  <PlusCircle className="w-4 h-4" /> {activeTab === 'chamados' ? 'Abrir novo chamado' : 'Novo registro'}
+                </button>
               </div>
 
-              <button
-                onClick={handleOpenNewModal}
-                className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-lg shadow font-medium text-sm transition flex-shrink-0"
-              >
-                <PlusCircle className="w-5 h-5" /> {activeTab === 'chamados' ? 'Abrir Novo Chamado' : 'Novo Registro'}
-              </button>
-            </header>
+              {/* Resumo do módulo */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <section aria-label="Por status" className="bg-white border border-[#DDE5E1] rounded-xl px-5 py-[18px] flex flex-col gap-3">
+                  <h2 className="font-display font-bold text-[15px]">Por status</h2>
+                  {resumoAtual.total > 0 && (
+                    <div className="flex h-3 rounded-full overflow-hidden gap-0.5" aria-hidden="true">
+                      {STATUS_ORDEM.filter((st) => resumoAtual.porStatus[st]).map((st) => (
+                        <div key={st} style={{ flex: `${resumoAtual.porStatus[st]} 1 0%`, background: STATUS_CORES[st] }} />
+                      ))}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[13px]">
+                    {STATUS_ORDEM.filter((st) => resumoAtual.porStatus[st] || ['Pendente', 'Em Andamento', 'Concluído'].includes(st)).map((st) => (
+                      <div key={st} className="flex justify-between gap-2">
+                        <span className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-sm" style={{ background: STATUS_CORES[st] }} />{st === 'Em Andamento' ? 'Em andamento' : st}</span>
+                        <b>{resumoAtual.porStatus[st] || 0}</b>
+                      </div>
+                    ))}
+                  </div>
+                </section>
 
-            <div className="p-8 flex-1 overflow-y-auto space-y-6">
+                {prazoAtual ? (
+                  <section aria-label="Prazo de atendimento" className="bg-white border border-[#DDE5E1] rounded-xl px-5 py-[18px] flex flex-col gap-2.5 text-[13px]">
+                    <h2 className="font-display font-bold text-[15px]">Prazo de atendimento · {slaHoras} h</h2>
+                    <div className="flex justify-between"><span>Dentro do prazo</span><b className="text-[#065F46]">{prazoAtual.dentro}</b></div>
+                    <div className="flex justify-between"><span>Perto de vencer</span><b className="text-[#92400E]">{prazoAtual.atencao}</b></div>
+                    <div className="flex justify-between"><span>Prazo estourado</span><b className="text-[#991B1B]">{prazoAtual.estourado}</b></div>
+                    {prazoAtual.semData > 0 && <div className="flex justify-between text-[#4A5A54]"><span>Sem data de solicitação</span><b>{prazoAtual.semData}</b></div>}
+                  </section>
+                ) : (
+                  <section aria-label="Por sistema" className="bg-white border border-[#DDE5E1] rounded-xl px-5 py-[18px] flex flex-col gap-2.5 text-[13px]">
+                    <h2 className="font-display font-bold text-[15px]">Ativos por sistema</h2>
+                    {resumoAtual.porSistema.length === 0 && <p className="text-[#4A5A54]">Nenhum registro ativo.</p>}
+                    {resumoAtual.porSistema.slice(0, 5).map((sis) => (
+                      <div key={sis.sistema} className="flex justify-between gap-2"><span className="truncate">{sis.sistema}</span><b>{sis.total}</b></div>
+                    ))}
+                  </section>
+                )}
+
+                <section aria-label="Tempo médio em aberto" className="bg-[#0A5F55] text-white rounded-xl px-5 py-[18px] flex flex-col gap-1.5">
+                  <div className="text-xs text-[#BFE3D6] font-semibold uppercase tracking-wider">Tempo médio em aberto</div>
+                  <div className="font-display font-extrabold text-[30px] leading-tight">
+                    {resumoAtual.mediaDias === null ? '—' : `${resumoAtual.mediaDias} dias`}
+                  </div>
+                  <div className="text-xs text-[#BFE3D6]">
+                    {resumoAtual.comDias ? `média dos ${resumoAtual.comDias} registros ativos` : 'sem registros ativos com data'}
+                    {resumoAtual.maisDe180 > 0 && ` · ${resumoAtual.maisDe180} há mais de 6 meses`}
+                  </div>
+                </section>
+              </div>
+
+              {/* Filtros rápidos */}
+              <div className="flex flex-wrap gap-2 print:hidden" role="group" aria-label="Filtros rápidos">
+                {[
+                  { label: 'Ativos', on: filtroAtivosLigado, acao: () => { setFilterStatus([]); setShowHistory(false); setFilterAntigos(false); setFilterSistema('Todos'); } },
+                  ...(activeTab === 'criticas'
+                    ? ['Easy Audit', 'SoulMV'].map((sis) => ({ label: sis, on: filterSistema === sis, acao: () => setFilterSistema(filterSistema === sis ? 'Todos' : sis) }))
+                    : []),
+                  { label: 'Mais de 6 meses', on: filterAntigos, acao: () => setFilterAntigos(!filterAntigos) },
+                  { label: 'Concluídos', on: filtroConcluidosLigado, acao: () => { setFilterStatus(filtroConcluidosLigado ? [] : ['Concluído']); setFilterAntigos(false); } },
+                ].map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    aria-pressed={chip.on}
+                    onClick={chip.acao}
+                    className={`h-[34px] px-3 rounded-full border text-[13px] transition ${
+                      chip.on ? 'bg-[#0A5F55] border-[#0A5F55] text-white font-semibold' : 'bg-white border-[#C9D6D0] text-[#12211B] font-medium hover:border-[#0A5F55]'
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+
               
               {/* Filtros e Alternância para Histórico */}
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+              <div className="bg-white p-5 rounded-xl border border-[#DDE5E1] space-y-3 print:hidden">
                 <div className="flex items-center justify-between border-b pb-2">
                   <span className="text-xs font-bold text-emerald-800 uppercase tracking-wider flex items-center gap-2">
                     <Filter className="w-4 h-4 text-emerald-600" /> Filtros e Busca Operacional
@@ -1339,7 +1539,7 @@ export default function App() {
               </div>
 
               {/* Tabela de Dados */}
-              <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-x-auto">
+              <div className="bg-white rounded-xl border border-[#DDE5E1] overflow-x-auto">
                 <table className="w-full text-left text-sm text-slate-600 min-w-[1450px]">
                   <thead className="bg-slate-50 border-b border-slate-200 text-xs uppercase text-slate-500 font-semibold">
                     <tr>
@@ -1458,6 +1658,9 @@ export default function App() {
                                 </td>
                                 <td className="p-4 text-xs font-semibold text-slate-700 whitespace-nowrap">
                                   {formatDate(dataExibicao)}
+                                      {statusAtivo(item.status) && diasEmAberto(item) !== null && (
+                                        <span className={`block text-[11px] font-semibold mt-0.5 ${diasEmAberto(item) > 180 ? 'text-red-700' : 'text-[#4A5A54]'}`}>há {diasEmAberto(item)} dias</span>
+                                      )}
                                 </td>
                                 <td className="p-4 text-center whitespace-nowrap">
                                   {item.anexoUrl ? (
@@ -1489,6 +1692,9 @@ export default function App() {
                                     <td className="p-4 font-medium text-slate-800 leading-relaxed">{item.criticaErro}</td>
                                     <td className="p-4 text-xs font-semibold text-slate-700 whitespace-nowrap">
                                       {formatDate(dataExibicao)}
+                                      {statusAtivo(item.status) && diasEmAberto(item) !== null && (
+                                        <span className={`block text-[11px] font-semibold mt-0.5 ${diasEmAberto(item) > 180 ? 'text-red-700' : 'text-[#4A5A54]'}`}>há {diasEmAberto(item)} dias</span>
+                                      )}
                                     </td>
                                     <td className="p-4 whitespace-nowrap">{item.sistema || 'SoulMV'}</td>
                                     <td className="p-4 whitespace-nowrap">{item.empresa || '-'} / {item.convenio || '-'}</td>
@@ -1501,6 +1707,9 @@ export default function App() {
                                     <td className="p-4 text-xs font-semibold text-slate-700 whitespace-nowrap">{item.tabela || '-'}</td>
                                     <td className="p-4 text-xs font-semibold text-slate-700 whitespace-nowrap">
                                       {formatDate(dataExibicao)}
+                                      {statusAtivo(item.status) && diasEmAberto(item) !== null && (
+                                        <span className={`block text-[11px] font-semibold mt-0.5 ${diasEmAberto(item) > 180 ? 'text-red-700' : 'text-[#4A5A54]'}`}>há {diasEmAberto(item)} dias</span>
+                                      )}
                                     </td>
                                     <td className="p-4 whitespace-nowrap">
                                       {sla48 && (
@@ -1520,6 +1729,9 @@ export default function App() {
                                     <td className="p-4 whitespace-nowrap">{item.tuss || 'Sem TUSS'} ({item.tabelaXml || '-'})</td>
                                     <td className="p-4 text-xs font-semibold text-slate-700 whitespace-nowrap">
                                       {formatDate(dataExibicao)}
+                                      {statusAtivo(item.status) && diasEmAberto(item) !== null && (
+                                        <span className={`block text-[11px] font-semibold mt-0.5 ${diasEmAberto(item) > 180 ? 'text-red-700' : 'text-[#4A5A54]'}`}>há {diasEmAberto(item)} dias</span>
+                                      )}
                                     </td>
                                     <td className="p-4 whitespace-nowrap">
                                       {sla24 && (
@@ -1634,6 +1846,7 @@ export default function App() {
                 )}
               </div>
             </div>
+            </div>
           </>
         )}
       </main>
@@ -1642,7 +1855,7 @@ export default function App() {
       {isConclusionModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl overflow-hidden border border-emerald-100">
-            <div className="px-6 py-4 bg-emerald-950 text-white flex justify-between items-center">
+            <div className="px-6 py-4 bg-[#0A5F55] text-white flex justify-between items-center">
               <h3 className="font-bold text-base flex items-center gap-2">
                 <CheckSquare className="w-5 h-5 text-emerald-400" /> Parecer de Conclusão da Demanda
               </h3>
@@ -1736,7 +1949,7 @@ export default function App() {
                 <button type="button" onClick={() => setIsConclusionModalOpen(false)} className="px-4 py-2 border rounded-lg text-xs font-semibold text-slate-600">
                   Cancelar
                 </button>
-                <button type="submit" className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow transition">
+                <button type="submit" className="px-4 py-2 bg-[#00995D] hover:bg-[#00804E] text-white rounded-lg text-xs font-bold shadow transition">
                   Salvar e Concluir Demanda
                 </button>
               </div>
@@ -1777,7 +1990,7 @@ export default function App() {
                   <span className="text-xs font-semibold text-slate-700 truncate max-w-[200px]">{viewParecerModal.anexoConclusaoNome}</span>
                   <button 
                     onClick={() => handleOpenAnexo({ anexoUrl: viewParecerModal.anexoConclusaoUrl, anexoNome: viewParecerModal.anexoConclusaoNome, anexoTipo: viewParecerModal.anexoConclusaoTipo })} 
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-bold flex items-center gap-1 transition"
+                    className="px-3 py-1.5 bg-[#00995D] hover:bg-[#00804E] text-white rounded text-xs font-bold flex items-center gap-1 transition"
                   >
                     <Download className="w-3.5 h-3.5" /> Ver / Baixar
                   </button>
@@ -1798,7 +2011,7 @@ export default function App() {
       {viewAnexo && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-md flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="px-6 py-4 bg-emerald-950 text-white flex justify-between items-center">
+            <div className="px-6 py-4 bg-[#0A5F55] text-white flex justify-between items-center">
               <h3 className="font-bold text-sm flex items-center gap-2">
                 <ImageIcon className="w-4 h-4 text-emerald-400" /> Visualizador de Anexo: {viewAnexo.nome}
               </h3>
@@ -1815,7 +2028,7 @@ export default function App() {
               <a 
                 href={viewAnexo.url} 
                 download={viewAnexo.nome || 'anexo_registro'}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition"
+                className="px-4 py-2 bg-[#00995D] hover:bg-[#00804E] text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition"
               >
                 <Download className="w-4 h-4" /> Baixar Imagem
               </a>
@@ -2149,7 +2362,7 @@ export default function App() {
 
               <div className="pt-4 flex justify-end gap-3 border-t">
                 <button type="button" onClick={() => setIsModalOpen(false)} className="px-4 py-2 border rounded-lg text-sm text-slate-600">Cancelar</button>
-                <button type="submit" className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm font-semibold">
+                <button type="submit" className="px-4 py-2 bg-[#00995D] hover:bg-[#00804E] text-white rounded-lg text-sm font-semibold">
                   {editingId ? 'Salvar Alterações' : 'Enviar Registro'}
                 </button>
               </div>
